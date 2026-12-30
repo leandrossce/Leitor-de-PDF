@@ -107,6 +107,14 @@ body.viewer-open{overflow:hidden}
 #passwordDialog input{width:100%;padding:10px;border-radius:8px;border:1px solid var(--border);background:var(--surface);color:var(--fg);min-height:46px}
 @media(max-width:810px){.reader-controls{grid-template-columns:1fr}.font-row{justify-content:flex-start}.navigation{justify-content:flex-start}.font-row input{width:auto;max-width:210px}.viewer-label{flex-basis:100%;margin:0}}
 @media(max-width:480px){.brand{font-size:16px}.brand-mark{width:30px;height:34px}.header-inner{gap:6px}.header-actions select{font-size:13px;max-width:90px}.shell-header{padding:8px 12px}main{padding:12px 9px 30px}.library-card{padding:17px 13px}.pick-zone{padding:15px;gap:8px}.pick-zone .button{flex:1}.file-entry{grid-template-columns:32px minmax(0,1fr);gap:9px}.file-size{grid-column:2}.reader-main{padding-top:9px}.reader-toolbar{padding:11px;gap:9px;border-radius:12px}.reader-heading h1{font-size:17px}.reader-heading .button{min-height:44px;font-size:13px;padding:8px}.toolbar-actions>button{font-size:13px;min-height:46px;padding:9px}.reader-controls{gap:6px;padding-top:8px}.navigation{gap:5px}.navigation button{padding:8px;font-size:13px}.jump{gap:5px}.jump input{width:58px}.jump-label{display:none}.page-card{margin-top:11px;padding:18px 13px;border-radius:11px}.page-page{margin-bottom:12px}.viewer-toolbar{gap:5px;padding:6px}.viewer-toolbar button,.viewer-toolbar .button{padding:8px;font-size:12px}.viewer-nav{flex-basis:100%}.viewer-hint{font-size:11px}}
+/* Biblioteca persistente */
+.resume-card{margin:18px 0 0;padding:14px;background:var(--surface2);border:1px solid var(--border);border-radius:12px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px}
+.resume-details{min-width:0;flex:1;overflow-wrap:anywhere}
+.resume-details strong{display:block;margin-top:3px}
+.cache-choice{margin:12px 0 0;padding:0;display:flex;align-items:center;gap:9px;font-size:14px;cursor:pointer}
+.cache-choice input{width:20px;height:20px;flex-shrink:0;accent-color:var(--accent)}
+.storage-note{margin:8px 0 0;font-size:12px;color:var(--muted)}
+@media(max-width:480px){.resume-card{padding:12px}.resume-card button{width:100%}}
 </style>
 </head>
 <body>
@@ -125,8 +133,15 @@ body.viewer-open{overflow:hidden}
    <label class="button" for="folder" tabindex="0" role="button">Escolher pasta</label><input id="folder" type="file" webkitdirectory multiple>
    <p>Selecione vários arquivos ou uma pasta. No computador, você também pode arrastar PDFs para cá.</p>
   </div>
+  <label class="cache-choice"><input id="cacheFiles" type="checkbox">Guardar cópias dos PDFs neste navegador</label>
+  <p class="storage-note">A lista e as páginas lidas são memorizadas. Com a opção acima, as cópias locais também ficam disponíveis para reabertura, conforme o espaço permitido pelo navegador.</p>
+  <p id="storageWarning" class="status error" role="status" hidden></p>
+  <section id="resumeCard" class="resume-card" hidden aria-label="Última leitura">
+    <div class="resume-details"><span class="muted">Último PDF aberto</span><strong id="resumeName"></strong><span class="muted" id="resumePage"></span></div>
+    <button id="resume" type="button" class="primary">Continuar leitura</button>
+  </section>
   <div class="library-list">
-   <div class="library-tools"><input id="search" type="search" placeholder="Buscar pelo nome ou pasta" aria-label="Buscar PDFs"><button id="clear" type="button" disabled>Limpar lista</button></div>
+   <div class="library-tools"><input id="search" type="search" placeholder="Buscar pelo nome ou pasta" aria-label="Buscar PDFs"><button id="clear" type="button" disabled>Limpar histórico</button></div>
    <p id="count" class="muted" aria-live="polite" style="margin:0 0 10px">Nenhum PDF selecionado</p>
    <div id="fileList" class="file-list"></div>
    <p class="status" id="libraryStatus" role="status" hidden></p>
@@ -71125,14 +71140,19 @@ const $ = id => document.getElementById(id);
 const library = $('library'), reader = $('reader'), article = $('article');
 const viewer = $('viewer'), stage = $('viewerStage'), viewerMessage = $('viewerMessage');
 const allFiles = new Map();
-const progressKey = 'leitor_pdf_progresso_v1', maxSaved = 150;
+const legacyKey = 'leitor_pdf_progresso_v1';
+const libraryKey = 'leitor_pdf_biblioteca_v2';
+const cacheKey = 'leitor_pdf_guardar_copias_v1';
+const catalog = new Map(), cachedKeys = new Set();
+let lastKey = null, pendingKey = null, dbPromise = null, cacheQueue = Promise.resolve();
+let cacheEnabled = readStore(cacheKey, false) === true;
+let storageIssue = '', cacheIssue = '', cacheEpoch = 0, openingCached = false;
 let book = null, libraryToken = 0, textToken = 0, imageToken = 0;
 let pdfApi = null, pdfInit = null, workerUrl = '', pdfModuleUrl = '';
 let renderTask = null, canvas = null, fullMode = false, ready = false;
 let scale = 1, fitScale = 1, x = 0, y = 0, stageWidth = 0, stageHeight = 0;
 let pointers = new Map(), downPoint = null, lastTap = null, pointerMoved = false, passwordRequest = null;
-let saved = readStore(progressKey, {});
-if (!saved || typeof saved !== 'object' || Array.isArray(saved)) saved = {};
+
 const zoomButtons = [$('zoomMinus'), $('zoomPlus'), $('fit'), $('save')];
 const font = $('fontSize');
 
@@ -71140,8 +71160,16 @@ function readStore(key, fallback) {
   try { const v = localStorage.getItem(key); return v === null ? fallback : JSON.parse(v); }
   catch (_) { return fallback; }
 }
+function updateStorageWarning(){
+  const element=$('storageWarning');element.textContent=[storageIssue,cacheIssue].filter(Boolean).join(' ');
+  element.hidden=!element.textContent;
+}
 function writeStore(key, value) {
-  try { localStorage.setItem(key, JSON.stringify(value)); } catch (_) {}
+  try { localStorage.setItem(key, JSON.stringify(value)); return true; }
+  catch (_) {
+    storageIssue='O navegador não permitiu gravar os dados locais. A lista e a leitura podem não ser recuperadas após fechar esta página.';
+    updateStorageWarning();return false;
+  }
 }
 function setTheme(mode) {
   if (!['light','dark','auto'].includes(mode)) mode='auto';
@@ -71159,16 +71187,155 @@ function setFont(n) {
 function fileKey(file) {
   return JSON.stringify([file.webkitRelativePath||file.name,file.size,file.lastModified||0]);
 }
+function recordFromKey(key, progress={}){
+  try{
+    const parts=JSON.parse(key);
+    if(!Array.isArray(parts)||parts.length!==3)return null;
+    const [path,size,modified]=parts;
+    if(typeof path!=='string'||!path||!Number.isFinite(size)||size<0||!Number.isFinite(modified))return null;
+    const name=path.split('/').pop();
+    if(!name)return null;
+    const count=Number.isInteger(progress?.count)&&progress.count>0?progress.count:0;
+    let page=Number.isInteger(progress?.page)&&progress.page>0?progress.page:1;
+    if(count)page=Math.min(page,count);
+    return {key,name,path,size,modified,page,count,updated:Number.isFinite(progress?.updated)?progress.updated:0,added:Number.isFinite(progress?.added)?progress.added:0};
+  }catch(_){return null;}
+}
+function persistCatalog(){
+  // One synchronous write keeps the catalogue and the last document consistent.
+  return writeStore(libraryKey,{version:2,lastKey,records:[...catalog.values()]});
+}
+function restoreCatalog(){
+  const state=readStore(libraryKey,null);
+  if(state?.version===2&&Array.isArray(state.records)){
+    for(const row of state.records){
+      const r=recordFromKey(row?.key,row);
+      if(r)catalog.set(r.key,r);
+    }
+    lastKey=typeof state.lastKey==='string'&&catalog.has(state.lastKey)?state.lastKey:null;
+  }else{
+    // Migrate previous per-document reading positions from the old reader.
+    const previous=readStore(legacyKey,{});
+    if(previous&&typeof previous==='object'&&!Array.isArray(previous)){
+      for(const [key,value] of Object.entries(previous)){
+        const r=recordFromKey(key,value);
+        if(r)catalog.set(key,r);
+      }
+      const recent=[...catalog.values()].filter(r=>r.count>0).sort((a,b)=>b.updated-a.updated)[0];
+      lastKey=recent?.key||null;
+    }
+    if(persistCatalog()){
+      try{localStorage.removeItem(legacyKey);}catch(_){}
+    }
+  }
+}
 function remembered(entry) {
-  const s=saved[entry.key];
-  return s && Number.isInteger(s.page) && s.page>0 ? s.page : 1;
+  return catalog.get(entry.key)?.page||1;
 }
 function remember() {
   if (!book || !book.count) return;
-  saved[book.key]={page:book.page, count:book.count, updated:Date.now()};
-  const pairs=Object.entries(saved).sort((a,b)=>(b[1]?.updated||0)-(a[1]?.updated||0));
-  saved=Object.fromEntries(pairs.slice(0,maxSaved));
-  writeStore(progressKey,saved);
+  const r=catalog.get(book.key);
+  if(!r)return;
+  r.page=book.page;r.count=book.count;r.updated=Date.now();
+  lastKey=book.key;persistCatalog();
+}
+function matchFile(file,preferred=null){
+  const key=fileKey(file);
+  if(catalog.has(key))return key;
+  // A folder selection may include a relative path that a file picker omits.
+  // Only reuse a record when name, size and modification date agree uniquely.
+  const matches=[...catalog.values()].filter(r=>r.name===file.name&&r.size===file.size&&r.modified===(file.lastModified||0));
+  if(preferred&&matches.length===1&&matches[0].key===preferred)return preferred;
+  if(matches.length===1&&(!file.webkitRelativePath||!matches[0].path.includes('/')))return matches[0].key;
+  return key;
+}
+function connectDB(){
+  if(!dbPromise){
+    dbPromise=new Promise((resolve,reject)=>{
+      try{
+        const request=indexedDB.open('leitor_pdf_documentos_v1',1);
+        request.onupgradeneeded=()=>request.result.createObjectStore('pdfs');
+        request.onsuccess=()=>{
+          const db=request.result;
+          db.onversionchange=()=>{db.close();dbPromise=null;};
+          resolve(db);
+        };
+        request.onerror=()=>reject(request.error||new Error('IndexedDB indisponível'));
+        request.onblocked=()=>reject(new Error('Banco de dados bloqueado por outra aba'));
+      }catch(e){reject(e);}
+    }).catch(e=>{dbPromise=null;throw e;});
+  }
+  return dbPromise;
+}
+async function dbOperation(mode,action){
+  const db=await connectDB();
+  return new Promise((resolve,reject)=>{
+    const tx=db.transaction('pdfs',mode);
+    const request=action(tx.objectStore('pdfs'));
+    tx.oncomplete=()=>resolve(request.result);
+    tx.onerror=()=>reject(tx.error||request.error||new Error('Falha no armazenamento'));
+    tx.onabort=()=>reject(tx.error||new Error('Operação cancelada'));
+  });
+}
+function cacheFailure(message){
+  cacheIssue=message;updateStorageWarning();
+}
+function queueCache(action){
+  const result=cacheQueue.then(action);
+  cacheQueue=result.catch(()=>{});
+  return result;
+}
+function saveCopy(entry){
+  if(!cacheEnabled||cachedKeys.has(entry.key))return Promise.resolve();
+  const epoch=cacheEpoch;
+  return queueCache(async()=>{
+    if(!cacheEnabled||epoch!==cacheEpoch||!catalog.has(entry.key)||cachedKeys.has(entry.key))return;
+    try{
+      await dbOperation('readwrite',store=>store.put(entry.file,entry.key));
+      if(epoch===cacheEpoch&&cacheEnabled){cachedKeys.add(entry.key);renderLibrary();}
+    }catch(e){
+      cacheFailure('Não foi possível guardar uma ou mais cópias dos PDFs. Pode faltar espaço ou o navegador pode bloquear o armazenamento. O histórico continua separado.');
+    }
+  });
+}
+async function restoreCache(){
+  if(!cacheEnabled)return;
+  const epoch=cacheEpoch;
+  try{
+    const keys=await queueCache(()=>dbOperation('readonly',store=>store.getAllKeys()));
+    if(epoch!==cacheEpoch||!cacheEnabled)return;
+    for(const key of keys)if(catalog.has(key))cachedKeys.add(key);
+    renderLibrary();
+  }catch(_){cacheFailure('Cópias locais indisponíveis neste navegador. Selecione novamente os arquivos quando necessário.');}
+}
+function clearCopies(){
+  cacheEpoch++;cachedKeys.clear();
+  return queueCache(()=>dbOperation('readwrite',store=>store.clear())).catch(()=>{
+    cacheFailure('Não foi possível remover as cópias locais. Use as configurações de armazenamento do navegador para apagá-las.');
+  });
+}
+function chooseRecord(record){
+  pendingKey=record.key;
+  status('Selecione novamente o PDF "'+record.name+'" para continuar na página '+record.page+'.');
+  $('files').value='';$('files').click();
+}
+async function openRecord(record){
+  if(openingCached)return;
+  const live=allFiles.get(record.key);
+  if(live){openFile(live);return;}
+  if(!cacheEnabled||!cachedKeys.has(record.key)){chooseRecord(record);return;}
+  openingCached=true;
+  try{
+    const file=await queueCache(()=>dbOperation('readonly',store=>store.get(record.key)));
+    if(!catalog.has(record.key)||!cacheEnabled||library.hidden)return;
+    if(!(file instanceof Blob)||file.size!==record.size)throw new Error('Cópia indisponível');
+    const restored=file instanceof File?file:new File([file],record.name,{type:'application/pdf',lastModified:record.modified});
+    const entry={key:record.key,file:restored};allFiles.set(record.key,entry);
+    openFile(entry);
+  }catch(_){
+    cachedKeys.delete(record.key);renderLibrary();
+    status('A cópia não está mais disponível. Clique novamente no PDF para selecioná-lo do dispositivo.',true);
+  }finally{openingCached=false;}
 }
 function sizeLabel(bytes) {
   if (bytes < 1024) return bytes+' B';
@@ -71180,24 +71347,42 @@ function status(message, error=false) {
   $('libraryStatus').classList.toggle('error',error);
   $('libraryStatus').hidden=!message;
 }
-function addFiles(files) {
-  let n=0, skipped=0;
+function addFiles(files, resumeKey=null) {
+  let n=0, skipped=0, relinked=0, target=null;
   for (const file of files) {
     if (!file || (!/\.pdf$/i.test(file.name) && file.type!=='application/pdf')) continue;
     if (!file.size) { skipped++; continue; }
-    const key=fileKey(file);
-    if(!allFiles.has(key)) { allFiles.set(key,{key,file}); n++; }
+    const key=matchFile(file,resumeKey);
+    const exists=catalog.has(key);
+    if(!exists){
+      const record=recordFromKey(key,{added:Date.now()});
+      if(!record)continue;
+      catalog.set(key,record);n++;
+    }else if(!allFiles.has(key)){relinked++;}
+    const entry={key,file};allFiles.set(key,entry);
+    if(cacheEnabled)saveCopy(entry);
+    if(key===resumeKey)target=entry;
   }
-  renderLibrary();
-  status(n ? n+' PDF'+(n===1?' adicionado.':'s adicionados.') :
-    skipped ? 'Arquivos vazios não podem ser abertos.' : 'Nenhum PDF novo foi encontrado.', !n && !!skipped);
+  persistCatalog();renderLibrary();
+  if(resumeKey){
+    if(target){status('');openFile(target);return;}
+    status('O arquivo selecionado não corresponde ao PDF anterior. O histórico foi preservado. Selecione a versão original do documento.',true);
+  }else status(n||relinked ? n+' novo(s) PDF(s) · '+relinked+' reconectado(s).' :
+    skipped ? 'Arquivos vazios não podem ser abertos.' : 'Nenhum PDF novo foi encontrado.', !n&&!relinked&&!!skipped);
 }
 function renderLibrary() {
   const query=$('search').value.trim().toLocaleLowerCase('pt-BR');
-  const values=[...allFiles.values()].sort((a,b)=>(a.file.webkitRelativePath||a.file.name).localeCompare(b.file.webkitRelativePath||b.file.name,'pt-BR',{numeric:true,sensitivity:'base'}));
-  const selected=values.filter(e=>(e.file.webkitRelativePath||e.file.name).toLocaleLowerCase('pt-BR').includes(query));
+  const values=[...catalog.values()].sort((a,b)=>a.path.localeCompare(b.path,'pt-BR',{numeric:true,sensitivity:'base'}));
+  const selected=values.filter(e=>e.path.toLocaleLowerCase('pt-BR').includes(query));
+  const last=lastKey?catalog.get(lastKey):null;
+  $('resumeCard').hidden=!last;
+  if(last){
+    $('resumeName').textContent=last.name;
+    $('resumePage').textContent='Página '+last.page+(last.count?' de '+last.count:'')+
+      (allFiles.has(last.key)||cacheEnabled&&cachedKeys.has(last.key)?'':' · selecione o arquivo para retomar');
+  }
   $('count').textContent=values.length ?
-    (query?selected.length+' de '+values.length:values.length)+' PDF'+(values.length===1?'':'s') :
+    (query?selected.length+' de '+values.length:values.length)+' PDF'+(values.length===1?'':'s')+' no histórico' :
     'Nenhum PDF selecionado';
   $('clear').disabled=!values.length;
   const list=$('fileList'); list.replaceChildren();
@@ -71209,14 +71394,15 @@ function renderLibrary() {
     const b=document.createElement('button');b.type='button';b.className='file-entry';
     const icon=document.createElement('span');icon.className='file-icon';icon.textContent='PDF';icon.setAttribute('aria-hidden','true');
     const main=document.createElement('span');
-    const name=document.createElement('span');name.className='file-name';name.textContent=e.file.name;
+    const name=document.createElement('span');name.className='file-name';name.textContent=e.name;
     const desc=document.createElement('span');desc.className='file-path';
-    const path=e.file.webkitRelativePath;
-    const last=remembered(e);
-    desc.textContent=(path&&path.includes('/')?path.slice(0,path.lastIndexOf('/'))+' · ':'')+(last>1?'Continuar na página '+last:'Abrir documento');
+    const path=e.path;
+    const progress=e.count?'Página '+e.page+' de '+e.count:'Ainda não lido';
+    const availability=allFiles.has(e.key)?'Disponível':cacheEnabled&&cachedKeys.has(e.key)?'Cópia local':'Selecionar novamente';
+    desc.textContent=(path.includes('/')?path.slice(0,path.lastIndexOf('/'))+' · ':'')+progress+' · '+availability;
     main.append(name,desc);
-    const size=document.createElement('span');size.className='file-size';size.textContent=sizeLabel(e.file.size);
-    b.append(icon,main,size);b.addEventListener('click',()=>openFile(e));frag.append(b);
+    const size=document.createElement('span');size.className='file-size';size.textContent=sizeLabel(e.size);
+    b.append(icon,main,size);b.addEventListener('click',()=>openRecord(e));frag.append(b);
   }
   list.append(frag);
 }
@@ -71608,11 +71794,35 @@ $('showImage').addEventListener('click',()=>openViewer(false));
 $('back').addEventListener('click',openLibrary);
 $('fontSize').addEventListener('input',()=>setFont(font.value));
 $('theme').addEventListener('change',()=>setTheme($('theme').value));
-$('files').addEventListener('change',ev=>{addFiles(ev.target.files);ev.target.value='';});
+$('files').addEventListener('change',ev=>{
+  const key=pendingKey;pendingKey=null;
+  addFiles(ev.target.files,key);ev.target.value='';
+});
+$('files').addEventListener('cancel',()=>{pendingKey=null;});
+$('resume').addEventListener('click',()=>{const r=catalog.get(lastKey);if(r)openRecord(r);});
+$('cacheFiles').addEventListener('change',async ev=>{
+  const enabled=ev.target.checked;
+  cacheEnabled=enabled;cacheEpoch++;cacheIssue='';updateStorageWarning();
+  writeStore(cacheKey,enabled);
+  if(enabled){
+    await restoreCache();
+    if(cacheEnabled)for(const entry of allFiles.values())saveCopy(entry);
+  }else{
+    await clearCopies();renderLibrary();
+  }
+});
 $('folder').addEventListener('change',ev=>{addFiles(ev.target.files);ev.target.value='';});
 document.querySelectorAll('label[role=button]').forEach(label=> label.addEventListener('keydown',ev=>{if(ev.key==='Enter'||ev.key===' '){ev.preventDefault();$(label.htmlFor).click();}}));
 $('search').addEventListener('input',renderLibrary);
-$('clear').addEventListener('click',()=>{allFiles.clear();renderLibrary();status('Lista limpa. Os arquivos originais permanecem no dispositivo.');});
+$('clear').addEventListener('click',async()=>{
+  if(!confirm('Apagar o histórico de leitura e as cópias guardadas neste navegador? Os PDFs originais não serão alterados.'))return;
+  allFiles.clear();catalog.clear();lastKey=null;pendingKey=null;
+  persistCatalog();
+  try{localStorage.removeItem(legacyKey);}catch(_){}
+  renderLibrary();status('Histórico limpo. Os arquivos originais permanecem no dispositivo.');
+  if(cacheEnabled||cachedKeys.size)await clearCopies();
+  else if(dbPromise||readStore(cacheKey,null)!==null)await clearCopies();
+});
 const drop=$('dropZone');
 for(const type of ['dragenter','dragover'])drop.addEventListener(type,ev=>{ev.preventDefault();drop.classList.add('drag-over');});
 for(const type of ['dragleave','drop'])drop.addEventListener(type,ev=>{ev.preventDefault();drop.classList.remove('drag-over');});
@@ -71636,9 +71846,12 @@ window.addEventListener('keydown',ev=>{
   if(ev.key==='ArrowRight'&&book?.page<book.count){ev.preventDefault();goTo(book.page+1);}
 });
 window.addEventListener('pagehide',remember);
+restoreCatalog();
+$('cacheFiles').checked=cacheEnabled;
 setTheme(readStore('leitor_pdf_theme','auto'));
 setFont(readStore('leitor_pdf_font',21));
 renderLibrary();
+restoreCache();
 })();
 
 </script>
